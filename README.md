@@ -3,6 +3,8 @@
 A small, fast, native desktop video player with tabs, for macOS, Linux and Windows.
 Written in Rust, with a UI that draws without a GPU process and stays light on memory.
 
+![Framebox](docs/screenshot.png)
+
 ## Features
 
 - Home, Subscriptions, History, Library, Watch later and Liked videos
