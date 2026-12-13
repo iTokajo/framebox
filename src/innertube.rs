@@ -39,6 +39,8 @@ pub struct Item {
     pub channel: String,
     /// Channel page ("UC…") when known.
     pub channel_id: String,
+    /// Channel handle without the "@", when the response carries it.
+    pub handle: String,
     /// Views, age and similar, joined with " • ".
     pub meta: String,
     pub duration: String,
@@ -73,6 +75,8 @@ pub struct Page {
     pub continuation: Option<String>,
     /// Channel pages: the channel and whether the account is subscribed.
     pub channel: Option<ChannelHeader>,
+    /// Every (channel id, handle) pair seen in the response.
+    pub handles: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +86,7 @@ pub struct ChannelHeader {
     pub byline: String,
     pub avatar: String,
     pub subscribed: Option<bool>,
+    pub handle: String,
 }
 
 /// Everything the watch page shows besides the video itself.
@@ -101,6 +106,11 @@ pub struct Details {
     /// `None` when not signed in.
     pub subscribed: Option<bool>,
     pub related: Vec<Item>,
+    /// YouTube's own disclosure ("Made with AI: Sounds or visuals were
+    /// altered or fully generated."), when the uploader set it.
+    pub ai_label: Option<String>,
+    /// Every (channel id, handle) pair seen in the response.
+    pub handles: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -394,6 +404,43 @@ fn channel_from_menu(v: &Value) -> Option<String> {
     found
 }
 
+/// "/@name" (or a full URL ending in it) → "name".
+fn handle_from_url(url: &str) -> Option<String> {
+    let h = url.rsplit_once("/@")?.1.split(['/', '?']).next()?;
+    (!h.is_empty()).then(|| h.to_string())
+}
+
+/// Every channel id → handle pair in a response: browse endpoints carry the
+/// channel's "/@handle" as canonicalBaseUrl.
+pub fn harvest_handles(v: &Value) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    walk(v, &mut |k, r| {
+        if k == "browseEndpoint"
+            && let Some(id) = r["browseId"].as_str()
+            && id.starts_with("UC")
+            && let Some(h) = r["canonicalBaseUrl"].as_str().and_then(handle_from_url)
+            && seen.insert(id.to_string())
+        {
+            out.push((id.to_string(), h));
+        }
+        true
+    });
+    out
+}
+
+/// The handle of `channel_id` inside one item, if any link carries it.
+fn handle_in(v: &Value, channel_id: &str) -> String {
+    if channel_id.is_empty() {
+        return String::new();
+    }
+    harvest_handles(v)
+        .into_iter()
+        .find(|(id, _)| id == channel_id)
+        .map(|(_, h)| h)
+        .unwrap_or_default()
+}
+
 /// TV tile (tileRenderer): videos, playlists and channels.
 fn parse_tile(r: &Value) -> Option<Item> {
     let content = r["contentType"].as_str().unwrap_or_default();
@@ -456,10 +503,17 @@ fn parse_tile(r: &Value) -> Option<Item> {
         Kind::Video { video_id } => video_thumb(video_id),
         _ => best_thumb(&header["thumbnail"]["thumbnails"], 320),
     };
+    if channel_id.is_empty()
+        && let Kind::Browse { browse_id } = &kind
+        && browse_id.starts_with("UC")
+    {
+        channel_id = browse_id.clone();
+    }
     Some(Item {
         kind,
         title: text(&meta["title"]),
         channel,
+        handle: handle_in(r, &channel_id),
         channel_id,
         meta: parts.join(" • "),
         duration: if live { "LIVE".into() } else { duration },
@@ -536,10 +590,17 @@ fn parse_lockup(r: &Value) -> Option<Item> {
             .map(|s| best_thumb(s, 320))
             .unwrap_or_default(),
     };
+    if channel_id.is_empty()
+        && let Kind::Browse { browse_id } = &kind
+        && browse_id.starts_with("UC")
+    {
+        channel_id = browse_id.clone();
+    }
     Some(Item {
         kind,
         title: text(&meta["title"]),
         channel,
+        handle: handle_in(r, &channel_id),
         channel_id,
         meta: parts.join(" • "),
         duration: if live { "LIVE".into() } else { duration },
@@ -656,7 +717,14 @@ fn parse_page(v: &Value) -> Page {
         .map(|c| c.name.clone())
         .or_else(|| find(v, "entityMetadataRenderer").map(|e| text(&e["title"])))
         .unwrap_or_default();
-    Page { title, sections, continuation, channel }
+    let mut channel = channel;
+    let handles = harvest_handles(v);
+    if let Some(ch) = channel.as_mut()
+        && let Some((_, h)) = handles.iter().find(|(id, _)| *id == ch.id)
+    {
+        ch.handle = h.clone();
+    }
+    Page { title, sections, continuation, channel, handles }
 }
 
 fn parse_channel_header(h: &Value) -> ChannelHeader {
@@ -680,6 +748,7 @@ fn parse_channel_header(h: &Value) -> ChannelHeader {
             .map(|t| best_thumb(t, 88))
             .unwrap_or_default(),
         subscribed: sub.and_then(|s| s["subscribed"].as_bool()),
+        handle: String::new(),
     }
 }
 
@@ -718,7 +787,31 @@ fn parse_details(v: &Value, video_id: &str) -> Details {
     collect_items(v, &mut related);
     related.retain(|i| i.video_id() != Some(video_id) && !i.is_channel);
     d.related = related;
+    d.ai_label = ai_label(v);
+    d.handles = harvest_handles(v);
     d
+}
+
+/// YouTube's "How this was made" section. It also announces auto-dubbed
+/// audio, which says nothing about the video itself, so only the altered or
+/// synthetic content disclosure counts.
+fn ai_label(v: &Value) -> Option<String> {
+    let mut found = None;
+    walk(v, &mut |k, r| {
+        if found.is_none() && k == "howThisWasMadeSectionViewModel" {
+            let header = text(&r["bodyHeader"]);
+            let body = text(&r["bodyText"]);
+            let body = body.trim().trim_end_matches("Learn more").trim().to_string();
+            let all = format!("{header} {body}").to_lowercase();
+            let links_disclosure = r.to_string().contains("answer/15447836");
+            let dub = all.contains("dub") || all.contains("audio track");
+            if links_disclosure || (!dub && (all.contains("made with ai") || all.contains("altered") || all.contains("synthetic"))) {
+                found = Some(if header.is_empty() { body } else { format!("{header}: {body}") });
+            }
+        }
+        found.is_none()
+    });
+    found
 }
 
 /// Video id from a pasted link or bare id; `None` for Shorts and anything else.
@@ -860,5 +953,32 @@ mod tests {
         let ch = p.channel.unwrap();
         assert_eq!(ch.subscribed, Some(true));
         assert_eq!(ch.id, "UC7E");
+    }
+
+    /// Trimmed from a real TV "next" response with YouTube's AI disclosure
+    /// (December 2026); an auto-dub note must not count.
+    #[test]
+    fn ai_label_and_handles() {
+        let v = json!({"contents":{
+          "videoMetadataRenderer":{"owner":{"videoOwnerRenderer":{"title":{"simpleText":"Impekable"},
+            "navigationEndpoint":{"browseEndpoint":{"browseId":"UCimp","canonicalBaseUrl":"/@Impekable"}}}}},
+          "items":[
+            {"howThisWasMadeSectionViewModel":{"sectionTitle":{"content":"How this was made"},
+              "bodyText":{"content":"Audio tracks for some languages were automatically generated."},"bodyHeader":{"content":"Auto-dubbed"}}},
+            {"howThisWasMadeSectionViewModel":{"sectionTitle":{"content":"How this was made"},
+              "bodyText":{"content":"Sounds or visuals were altered or fully generated."},"bodyHeader":{"content":"Made with AI"}}}
+          ],
+          "tileRenderer":{"onSelectCommand":{"watchEndpoint":{"videoId":"abcdefghijk"}},
+            "metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Clip"},"lines":[
+              {"lineRenderer":{"items":[{"lineItemRenderer":{"text":{"runs":[{"text":"Other","navigationEndpoint":{"browseEndpoint":{"browseId":"UCother","canonicalBaseUrl":"/@Other.Name"}}}]}}}]}}]}}}
+        }});
+        let d = parse_details(&v, "x");
+        assert_eq!(d.ai_label.as_deref(), Some("Made with AI: Sounds or visuals were altered or fully generated."));
+        let mut handles = d.handles.clone();
+        handles.sort();
+        assert_eq!(handles, vec![("UCimp".to_string(), "Impekable".to_string()), ("UCother".to_string(), "Other.Name".to_string())]);
+        assert_eq!(d.related[0].handle, "Other.Name");
+        let dub = json!({"howThisWasMadeSectionViewModel":{"bodyText":{"content":"Audio tracks for some languages were automatically generated."},"bodyHeader":{"content":"Auto-dubbed"}}});
+        assert_eq!(ai_label(&dub), None);
     }
 }

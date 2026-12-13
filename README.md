@@ -16,6 +16,7 @@ Written in Rust, with a UI that draws without a GPU process and stays light on m
 - Open tabs are restored with their position on the next start
 - System media keys and Now Playing (macOS), SMTC (Windows) and MPRIS (Linux)
 - Shorts are not shown
+- AI-generated content: hide it, mark it with a badge, or do nothing (see below)
 
 Keyboard: <kbd>Space</kbd>/<kbd>K</kbd> play/pause, <kbd>J</kbd>/<kbd>L</kbd> ±10 s, <kbd>←</kbd>/<kbd>→</kbd> ±5 s, <kbd>F</kbd> full screen,
 <kbd>Ctrl/⌘ T</kbd> new tab, <kbd>Ctrl/⌘ W</kbd> close tab, <kbd>Ctrl Tab</kbd> next tab, <kbd>Ctrl/⌘ L</kbd> search, <kbd>Esc</kbd> leave full screen.
@@ -26,6 +27,16 @@ Keyboard: <kbd>Space</kbd>/<kbd>K</kbd> play/pause, <kbd>J</kbd>/<kbd>L</kbd> ±
 - Video: [libmpv](https://mpv.io), loaded at run time. Frames are drawn with mpv's software render API on their own thread, at the size they are shown, and handed to the UI as images
 - Pages come from the same API the TV apps use, which is also the only one that accepts the sign-in from a third-party app
 - Streams are resolved with [yt-dlp](https://github.com/yt-dlp/yt-dlp), which uses [Deno](https://deno.com) as its JavaScript runtime. Both are downloaded once on first run from their official GitHub releases into the app's data folder, checksum-verified, and kept up to date automatically
+
+## AI-generated content
+
+Pick what happens under **AI content** in the sidebar: hide it, show a badge, or do nothing. Detection uses no machine learning:
+
+- **Community list.** Channels on the [AiSList](https://aisloplist.com) block list ([source](https://github.com/Override92/AiSList), CC BY-NC 4.0) get an **AI** badge, and are left out in hide mode. Channels on its watch list get **AI?**. Both lists are downloaded from GitHub and checked for updates every hour. The list names channels by handle; handles come from the pages the app already loads, and the few it doesn't know yet are looked up in the background, then remembered.
+- **YouTube's own label.** Videos the uploader marked as altered or synthetic ("Made with AI") are marked on the watch page, and the channel's other videos get **AI?**.
+- **Simple hints**, which only ever give **AI?** and are never hidden: AI video, image and music tool names or tags in a title or description (Sora, Veo, Midjourney, Suno, "AI generated", #aiart…), and a channel that uploaded eight or more videos in the last day.
+
+The reason is shown next to each badge. If a channel is listed by mistake, or missing, report it on aisloplist.com.
 
 ## Setup
 
@@ -83,7 +94,7 @@ scripts/package.sh        # zips/tarballs into dist/
 |---|---|---|---|
 | Settings, sign-in, open tabs | `~/Library/Application Support/framebox` | `~/.config/framebox` | `%APPDATA%\framebox` |
 | yt-dlp, Deno | same as settings, `bin/` | `~/.local/share/framebox/bin` | `%APPDATA%\framebox\bin` |
-| Thumbnail cache | `~/Library/Caches/framebox` | `~/.cache/framebox` | `%LOCALAPPDATA%\framebox` |
+| Thumbnail cache, AI channel lists (`ai/`) | `~/Library/Caches/framebox` | `~/.cache/framebox` | `%LOCALAPPDATA%\framebox` |
 
 Sign-in tokens are stored only on your computer, readable by your user only. To sign out, use the account menu in the app, or delete the settings folder.
 

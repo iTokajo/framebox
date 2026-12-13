@@ -17,6 +17,8 @@ pub struct Config {
     pub ytdlp_path: Option<String>,
     /// Watch tabs to reopen on the next start.
     pub open_tabs: Vec<SavedTab>,
+    /// AI-generated content: 0 do nothing, 1 show a badge, 2 hide it.
+    pub ai_mode: u8,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -37,6 +39,7 @@ impl Default for Config {
             max_height: 1080,
             ytdlp_path: None,
             open_tabs: Vec::new(),
+            ai_mode: 1,
         }
     }
 }

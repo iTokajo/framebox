@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai;
 mod auth;
 mod config;
 mod innertube;
@@ -33,6 +34,7 @@ pub struct Ctx {
     config: Mutex<Config>,
     signin_cancel: Mutex<Arc<AtomicBool>>,
     thumbs: thumbs::Loader,
+    ai: Arc<ai::Detector>,
 }
 
 impl Ctx {
@@ -57,6 +59,19 @@ impl Ctx {
 
     fn signed_in(&self) -> bool {
         self.config.lock().unwrap().active().is_some()
+    }
+
+    /// 0 do nothing, 1 badge, 2 hide.
+    fn ai_mode(&self) -> u8 {
+        self.config.lock().unwrap().ai_mode
+    }
+
+    /// Feeds what a response taught us to the AI detector.
+    fn learn_from(&self, handles: &[(String, String)], items: &[&Item]) {
+        self.ai.learn(handles);
+        if self.ai_mode() > 0 {
+            self.ai.want_handles(items.iter().copied());
+        }
     }
 }
 
@@ -240,7 +255,16 @@ fn fmt_time(secs: f64) -> String {
     }
 }
 
-fn item_data(it: &Item) -> ItemData {
+fn item_kind(it: &Item) -> i32 {
+    match &it.kind {
+        Kind::Video { .. } => 0,
+        Kind::Browse { browse_id } if it.is_channel || browse_id.starts_with("UC") => 2,
+        Kind::Browse { .. } => 1,
+    }
+}
+
+/// `index` is the item's place in its section, kept when others are hidden.
+fn item_data(it: &Item, index: usize, v: &ai::Verdict) -> ItemData {
     let kind = match &it.kind {
         Kind::Video { .. } => 0,
         Kind::Browse { browse_id } if it.is_channel || browse_id.starts_with("UC") => 2,
@@ -254,7 +278,27 @@ fn item_data(it: &Item) -> ItemData {
         thumb: Image::default(),
         kind,
         live: it.live,
+        index: index as i32,
+        ai: v.level as i32,
+        ai_reason: v.reason.as_str().into(),
     }
+}
+
+/// Hide mode drops only what is surely AI; hints keep their badge.
+fn hidden(mode: u8, v: &ai::Verdict) -> bool {
+    mode == 2 && v.level == ai::Level::Ai
+}
+
+fn fmt_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn open_url(url: &str) {
@@ -485,7 +529,7 @@ impl App {
                         model.push(RowData {
                             kind: 3,
                             title: ch.name.as_str().into(),
-                            item: ItemData { meta: ch.byline.as_str().into(), ..Default::default() },
+                            item: ItemData { meta: String::new().into(), ..Default::default() },
                             ..Default::default()
                         });
                         ui.set_channel_subscribed(match ch.subscribed {
@@ -497,7 +541,15 @@ impl App {
                         self.image(&avatar, 96.0, 96.0, |app, img| app.ui().set_channel_avatar(img));
                     }
                     let sections = page.sections.clone();
+                    let has_channel = page.channel.is_some();
                     drop(tabs);
+                    if has_channel {
+                        let meta = self.channel_meta(self.ctx.ai_mode());
+                        if let Some(mut r) = model.row_data(model.row_count() - 1) {
+                            r.item.meta = meta.into();
+                            model.set_row_data(model.row_count() - 1, r);
+                        }
+                    }
                     for (si, s) in sections.iter().enumerate() {
                         self.push_section_rows(si, s, 0);
                     }
@@ -519,11 +571,21 @@ impl App {
     }
 
     /// Appends rows for `section.items[from..]`: a header and a carousel for
-    /// titled shelves, one row per item for plain lists.
+    /// titled shelves, one row per item for plain lists. Hidden AI items are
+    /// left out; rows keep each item's index in its section.
     fn push_section_rows(self: &Rc<Self>, si: usize, section: &Section, from: usize) {
         let model = self.rows.borrow().clone();
+        let mode = self.ctx.ai_mode();
+        let visible: Vec<(usize, &Item, ai::Verdict)> = section
+            .items
+            .iter()
+            .enumerate()
+            .skip(from)
+            .map(|(i, it)| (i, it, self.verdict(mode, it)))
+            .filter(|(_, _, v)| !hidden(mode, v))
+            .collect();
         if !section.title.is_empty() {
-            if from > 0 {
+            if from > 0 || visible.is_empty() {
                 return;
             }
             model.push(RowData {
@@ -533,45 +595,200 @@ impl App {
                 more: section.more.is_some(),
                 ..Default::default()
             });
-            let items = Rc::new(VecModel::from(section.items.iter().map(item_data).collect::<Vec<_>>()));
+            let items = Rc::new(VecModel::from(
+                visible.iter().map(|(i, it, v)| item_data(it, *i, v)).collect::<Vec<_>>(),
+            ));
             model.push(RowData {
                 kind: 1,
                 items: ModelRc::from(items.clone()),
                 section: si as i32,
                 ..Default::default()
             });
-            for (i, it) in section.items.iter().enumerate() {
+            for (i, it, _) in &visible {
                 let items = items.clone();
-                let round = item_data(it).kind == 2;
+                let (i, round) = (*i as i32, item_kind(it) == 2);
                 let (w, h) = if round { (140.0, 140.0) } else { (248.0, 140.0) };
                 self.image(&it.thumb, w, h, move |_, img| {
-                    if let Some(mut d) = items.row_data(i) {
+                    // Find it by index: rows may have been hidden since.
+                    if let Some(pos) = items.iter().position(|d| d.index == i) {
+                        let mut d = items.row_data(pos).unwrap();
                         d.thumb = img;
-                        items.set_row_data(i, d);
+                        items.set_row_data(pos, d);
                     }
                 });
             }
         } else {
-            for (i, it) in section.items.iter().enumerate().skip(from) {
-                let row = model.row_count();
+            for (i, it, v) in &visible {
                 model.push(RowData {
                     kind: 2,
-                    item: item_data(it),
+                    item: item_data(it, *i, v),
                     section: si as i32,
-                    index: i as i32,
+                    index: *i as i32,
                     ..Default::default()
                 });
                 let m = model.clone();
-                let round = item_data(it).kind == 2;
+                let (i, round) = (*i as i32, item_kind(it) == 2);
                 let (w, h) = if round { (135.0, 135.0) } else { (240.0, 135.0) };
                 self.image(&it.thumb, w, h, move |_, img| {
-                    if let Some(mut d) = m.row_data(row) {
+                    if let Some(pos) = m.iter().position(|r| r.kind == 2 && r.section == si as i32 && r.index == i) {
+                        let mut d = m.row_data(pos).unwrap();
                         d.item.thumb = img;
-                        m.set_row_data(row, d);
+                        m.set_row_data(pos, d);
                     }
                 });
             }
         }
+    }
+
+    fn verdict(&self, mode: u8, it: &Item) -> ai::Verdict {
+        if mode == 0 { ai::Verdict::default() } else { self.ctx.ai.item(it) }
+    }
+
+    /// Re-checks what is on screen after the lists or known channels change:
+    /// updates badges in place and drops newly hidden items.
+    fn refresh_ai(self: &Rc<Self>) {
+        let mode = self.ctx.ai_mode();
+        let rows = self.rows.borrow().clone();
+        let update = |d: &mut ItemData, it: &Item| -> Option<bool> {
+            let v = self.verdict(mode, it);
+            if hidden(mode, &v) {
+                return Some(true);
+            }
+            let (level, reason) = (v.level as i32, slint::SharedString::from(v.reason.as_str()));
+            if d.ai == level && d.ai_reason == reason {
+                return None;
+            }
+            d.ai = level;
+            d.ai_reason = reason;
+            Some(false)
+        };
+        let view_is_browse = matches!(self.tabs.borrow()[self.active.get()].top(), View::Browse(_));
+        if view_is_browse {
+            for pos in (0..rows.row_count()).rev() {
+                let mut r = rows.row_data(pos).unwrap();
+                match r.kind {
+                    1 => {
+                        let items = r.items.clone();
+                        let Some(vm) = items.as_any().downcast_ref::<VecModel<ItemData>>() else { continue };
+                        for ip in (0..vm.row_count()).rev() {
+                            let mut d = vm.row_data(ip).unwrap();
+                            let Some(it) = self.page_item(r.section as usize, d.index as usize) else { continue };
+                            match update(&mut d, &it) {
+                                Some(true) => {
+                                    vm.remove(ip);
+                                }
+                                Some(false) => vm.set_row_data(ip, d),
+                                None => {}
+                            }
+                        }
+                        if vm.row_count() == 0 {
+                            rows.remove(pos);
+                            // Its header sits right above.
+                            if pos > 0 && rows.row_data(pos - 1).is_some_and(|h| h.kind == 0) {
+                                rows.remove(pos - 1);
+                            }
+                        }
+                    }
+                    2 => {
+                        let Some(it) = self.page_item(r.section as usize, r.index as usize) else { continue };
+                        match update(&mut r.item, &it) {
+                            Some(true) => {
+                                rows.remove(pos);
+                            }
+                            Some(false) => rows.set_row_data(pos, r),
+                            None => {}
+                        }
+                    }
+                    3 => {
+                        let meta = self.channel_meta(mode);
+                        if r.item.meta != meta.as_str() {
+                            r.item.meta = meta.into();
+                            rows.set_row_data(pos, r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            let related = self.related.borrow().clone();
+            for ip in (0..related.row_count()).rev() {
+                let mut d = related.row_data(ip).unwrap();
+                let Some(it) = self.related_item(d.index as usize) else { continue };
+                match update(&mut d, &it) {
+                    Some(true) => {
+                        related.remove(ip);
+                    }
+                    Some(false) => related.set_row_data(ip, d),
+                    None => {}
+                }
+            }
+            let details = {
+                let tabs = self.tabs.borrow();
+                match tabs[self.active.get()].top() {
+                    View::Watch(w) => w.details.clone(),
+                    _ => None,
+                }
+            };
+            if let Some(d) = details {
+                self.set_watch_ai(mode, &d);
+            }
+        }
+        self.render_ai_status();
+    }
+
+    /// Channel header line, with the AI verdict when there is one.
+    fn channel_meta(&self, mode: u8) -> String {
+        let tabs = self.tabs.borrow();
+        let View::Browse(b) = tabs[self.active.get()].top() else { return String::new() };
+        let Some(page) = &b.page else { return String::new() };
+        let Some(ch) = &page.channel else { return String::new() };
+        let v = if mode == 0 { ai::Verdict::default() } else { self.ctx.ai.channel_page(page) };
+        match v.level {
+            ai::Level::None => ch.byline.clone(),
+            ai::Level::Possible => format!("{}  ·  Possibly AI-generated: {}", ch.byline, v.reason),
+            ai::Level::Ai => format!("{}  ·  AI-generated: {}", ch.byline, v.reason),
+        }
+    }
+
+    fn set_watch_ai(&self, mode: u8, d: &Details) {
+        let v = if mode == 0 { ai::Verdict::default() } else { self.ctx.ai.watch(d) };
+        let ui = self.ui();
+        ui.set_watch_ai(v.level as i32);
+        ui.set_watch_ai_reason(v.reason.as_str().into());
+    }
+
+    fn render_ai_status(&self) {
+        let (block, warn, checked, error) = self.ctx.ai.status();
+        let ago = if checked == 0 {
+            "not downloaded yet".to_string()
+        } else {
+            let mins = auth::now().saturating_sub(checked) / 60;
+            match mins {
+                0 => "checked just now".into(),
+                1..=59 => format!("checked {mins} min ago"),
+                _ => format!("checked {} h ago", mins / 60),
+            }
+        };
+        let mut s = format!(
+            "{} channels on the block list, {} on the watch list, {ago}.",
+            fmt_count(block),
+            fmt_count(warn)
+        );
+        if let Some(e) = error {
+            s.push_str(&format!(" Last update failed: {e}"));
+        }
+        self.ui().set_ai_status(s.into());
+    }
+
+    fn set_ai_mode(self: &Rc<Self>, mode: i32) {
+        {
+            let mut c = self.ctx.config.lock().unwrap();
+            c.ai_mode = mode.clamp(0, 2) as u8;
+            c.save();
+        }
+        self.ctx.ai.set_enabled(mode > 0);
+        self.ui().set_ai_mode(mode);
+        self.render();
     }
 
     fn load_page(self: &Rc<Self>) {
@@ -609,6 +826,8 @@ impl App {
                 b.loading = false;
                 match res {
                     Ok(page) => {
+                        let items: Vec<&Item> = page.sections.iter().flat_map(|s| &s.items).collect();
+                        self.ctx.learn_from(&page.handles, &items);
                         if !page.title.is_empty() && b.nav < 0 && !matches!(b.source, Source::Search(_)) {
                             b.title = page.title.clone();
                         }
@@ -661,6 +880,8 @@ impl App {
                         return;
                     }
                 };
+                let items: Vec<&Item> = more.sections.iter().flat_map(|s| &s.items).collect();
+                app.ctx.learn_from(&more.handles, &items);
                 // Merge into the page; remember what to draw.
                 let mut draw: Vec<(usize, Section, usize)> = Vec::new();
                 app.with_view(view_uid, |v| {
@@ -766,15 +987,28 @@ impl App {
                 });
                 ui.set_watch_channel_thumb(Image::default());
                 self.image(&d.channel_thumb, 40.0, 40.0, |app, img| app.ui().set_watch_channel_thumb(img));
-                let model = Rc::new(VecModel::from(d.related.iter().map(item_data).collect::<Vec<_>>()));
+                let mode = self.ctx.ai_mode();
+                self.set_watch_ai(mode, d);
+                let visible: Vec<(usize, &Item, ai::Verdict)> = d
+                    .related
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (i, it, self.verdict(mode, it)))
+                    .filter(|(_, _, v)| !hidden(mode, v))
+                    .collect();
+                let model = Rc::new(VecModel::from(
+                    visible.iter().map(|(i, it, v)| item_data(it, *i, v)).collect::<Vec<_>>(),
+                ));
                 ui.set_related(ModelRc::from(model.clone()));
                 *self.related.borrow_mut() = model.clone();
-                for (i, it) in d.related.iter().enumerate() {
+                for (i, it, _) in &visible {
                     let m = model.clone();
+                    let i = *i as i32;
                     self.image(&it.thumb, 168.0, 94.0, move |_, img| {
-                        if let Some(mut x) = m.row_data(i) {
+                        if let Some(pos) = m.iter().position(|x| x.index == i) {
+                            let mut x = m.row_data(pos).unwrap();
                             x.thumb = img;
-                            m.set_row_data(i, x);
+                            m.set_row_data(pos, x);
                         }
                     });
                 }
@@ -789,6 +1023,8 @@ impl App {
                 ui.set_watch_like(0);
                 ui.set_watch_subscribed(-1);
                 ui.set_watch_channel_thumb(Image::default());
+                ui.set_watch_ai(0);
+                ui.set_watch_ai_reason("".into());
                 let model = Rc::new(VecModel::<ItemData>::default());
                 ui.set_related(ModelRc::from(model.clone()));
                 *self.related.borrow_mut() = model;
@@ -810,6 +1046,24 @@ impl App {
                     }
                 };
                 let title = d.title.clone();
+                let mut items: Vec<&Item> = d.related.iter().collect();
+                let owner = Item {
+                    kind: Kind::Video { video_id: String::new() },
+                    title: String::new(),
+                    channel: String::new(),
+                    channel_id: d.channel_id.clone(),
+                    handle: String::new(),
+                    meta: String::new(),
+                    duration: String::new(),
+                    thumb: String::new(),
+                    live: false,
+                    is_channel: false,
+                };
+                items.insert(0, &owner);
+                app.ctx.learn_from(&d.handles, &items);
+                if d.ai_label.is_some() && app.ctx.ai.mark_labelled(&d.channel_id) {
+                    app.ctx.ai.save();
+                }
                 app.with_view(view_uid, |v| {
                     if let View::Watch(w) = v {
                         if !title.is_empty() {
@@ -1023,7 +1277,10 @@ impl App {
         }
         let next = self
             .with_view(view_uid, |v| match v {
-                View::Watch(w) => w.details.as_ref().and_then(|d| d.related.first().cloned()),
+                View::Watch(w) => w.details.as_ref().and_then(|d| {
+                    let mode = self.ctx.ai_mode();
+                    d.related.iter().find(|it| !hidden(mode, &self.verdict(mode, it))).cloned()
+                }),
                 _ => None,
             })
             .flatten();
@@ -1703,6 +1960,7 @@ fn main() -> anyhow::Result<()> {
             },
         ),
         thumbs: thumbs::Loader::new(agent.clone(), config::cache_dir().join("thumbs")),
+        ai: ai::Detector::new(agent.clone(), config::cache_dir().join("ai")),
         agent,
         config: Mutex::new(cfg.clone()),
         signin_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -1856,6 +2114,36 @@ fn main() -> anyhow::Result<()> {
         a.ctx.signin_cancel.lock().unwrap().store(true, Ordering::Relaxed);
         a.ui().set_signin_step(0);
     });
+
+    cb!(on_set_ai_mode, |a, m| a.set_ai_mode(m));
+    cb!(on_ai_refresh, |a| {
+        a.ctx.ai.refresh_soon();
+        a.ui().set_ai_status("Checking for an update…".into());
+    });
+    cb!(on_ai_settings_opened, |a| a.render_ai_status());
+    cb!(on_open_ai_site, |_a| open_url("https://aisloplist.com"));
+    app.ui().set_ai_mode(app.ctx.ai_mode() as i32);
+    app.ctx.ai.set_enabled(app.ctx.ai_mode() > 0);
+    {
+        let ctx = app.ctx.clone();
+        let weak = Arc::downgrade(&ctx);
+        ctx.ai.start(
+            || with_app(|app| app.refresh_ai()),
+            move |channel_id, video_id| {
+                let Some(ctx) = weak.upgrade() else { return Vec::new() };
+                // Watch data is ~4x smaller than a channel page and lists the
+                // handles of the related videos' channels too.
+                let res = match video_id {
+                    Some(v) => ctx.api.details(None, v).map(|d| d.handles),
+                    None => ctx.api.browse(None, channel_id).map(|p| p.handles),
+                };
+                res.unwrap_or_else(|e| {
+                    eprintln!("channel lookup {channel_id}: {e:#}");
+                    Vec::new()
+                })
+            },
+        );
+    }
 
     app.render_accounts();
     app.refresh_account_info();

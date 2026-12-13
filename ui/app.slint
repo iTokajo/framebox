@@ -9,6 +9,11 @@ export struct ItemData {
     // 0 video, 1 playlist / page, 2 channel
     kind: int,
     live: bool,
+    // Place in its section (stays put when other items are hidden).
+    index: int,
+    // AI-generated content: 0 no signal, 1 possibly, 2 AI-generated
+    ai: int,
+    ai-reason: string,
 }
 
 // One row of a page. kind: 0 section header, 1 card carousel, 2 list row,
@@ -71,6 +76,7 @@ export global Icons {
     out property <string> thumb-down: "M15 3H6c-.83 0-1.54.5-1.84 1.22l-3.02 7.05c-.09.23-.14.47-.14.73v2c0 1.1.9 2 2 2h6.31l-.95 4.57-.03.32c0 .41.17.79.44 1.06L9.83 23l6.59-6.59c.36-.36.58-.86.58-1.41V5c0-1.1-.9-2-2-2zm4 0v12h4V3h-4z";
     out property <string> video: "M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z";
     out property <string> page: "M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z";
+    out property <string> spark: "M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z";
     out property <string> info: "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z";
 }
 
@@ -178,11 +184,22 @@ component ItemTouch inherits TouchArea {
     }
 }
 
+// "AI" for AI-generated content, "AI?" for a hint.
+component AiBadge inherits Rectangle {
+    in property <int> level;
+    width: label.preferred-width + 10px;
+    height: 18px;
+    border-radius: 4px;
+    background: level == 2 ? #e8590c : #b08900e6;
+    label := Text { text: level == 2 ? "AI" : "AI?"; color: white; font-size: 11px; font-weight: 800; }
+}
+
 component Thumb inherits Rectangle {
     in property <image> source;
     in property <string> duration;
     in property <bool> live;
     in property <bool> round;
+    in property <int> ai;
     border-radius: round ? min(self.width, self.height) / 2 : 8px;
     clip: true;
     background: Theme.raised;
@@ -201,6 +218,7 @@ component Thumb inherits Rectangle {
         background: live ? #cc0000 : #000c;
         dur := Text { text: duration; color: white; font-size: 11px; font-weight: 600; }
     }
+    if ai > 0: AiBadge { x: 6px; y: 6px; level: ai; }
 }
 
 component VideoCard inherits Rectangle {
@@ -229,6 +247,7 @@ component VideoCard inherits Rectangle {
                 duration: item.duration;
                 live: item.live;
                 round: item.kind == 2;
+                ai: item.ai;
             }
         }
         Rectangle { height: 4px; }
@@ -275,6 +294,7 @@ component VideoRow inherits Rectangle {
                 duration: item.duration;
                 live: item.live;
                 round: item.kind == 2;
+                ai: item.ai;
             }
         }
         VerticalLayout {
@@ -292,6 +312,12 @@ component VideoRow inherits Rectangle {
             }
             if item.channel != "": Text { text: item.channel; color: Theme.dim; font-size: 12px; overflow: elide; }
             if item.meta != "": Text { text: item.meta; color: Theme.dim; font-size: 12px; overflow: elide; }
+            if item.ai > 0 && thumb-width > 200px: Text {
+                text: (item.ai == 2 ? "AI-generated: " : "Possibly AI-generated: ") + item.ai-reason;
+                color: item.ai == 2 ? #ff8a4c : #e0b000;
+                font-size: 12px;
+                overflow: elide;
+            }
         }
     }
 }
@@ -339,11 +365,11 @@ component ContentRow inherits Rectangle {
         HorizontalLayout {
             spacing: 8px;
             alignment: start;
-            for it[i] in data.items: VideoCard {
+            for it in data.items: VideoCard {
                 item: it;
-                open => { root.open(data.section, i); }
-                open-new-tab => { root.open-new-tab(data.section, i); }
-                menu(x, y) => { root.menu(data.section, i, x, y); }
+                open => { root.open(data.section, it.index); }
+                open-new-tab => { root.open-new-tab(data.section, it.index); }
+                menu(x, y) => { root.menu(data.section, it.index, x, y); }
             }
         }
     }
@@ -485,6 +511,16 @@ export component AppWindow inherits Window {
     in property <string> watch-likes;
     in property <int> watch-subscribed: -1; // -1 hidden
     in property <[ItemData]> related;
+    in property <int> watch-ai; // 0 none, 1 possibly, 2 AI-generated
+    in property <string> watch-ai-reason;
+    // AI-generated content setting: 0 do nothing, 1 badge, 2 hide
+    in-out property <int> ai-mode: 1;
+    in property <string> ai-status;
+    in-out property <bool> show-ai-settings;
+    callback set-ai-mode(int);
+    callback ai-refresh();
+    callback ai-settings-opened();
+    callback open-ai-site();
     in property <image> video-frame;
     in property <image> poster;
     // this tab's video is in the player
@@ -696,6 +732,11 @@ export component AppWindow inherits Window {
                     NavButton { label: "Library"; icon: Icons.library; selected: nav-selected == 3; clicked => { root.navigate(3); } }
                     NavButton { label: "Watch later"; icon: Icons.later; selected: nav-selected == 4; clicked => { root.navigate(4); } }
                     NavButton { label: "Liked videos"; icon: Icons.thumb-up; selected: nav-selected == 5; clicked => { root.navigate(5); } }
+                    Rectangle { height: 1px; background: Theme.raised; }
+                    NavButton {
+                        label: "AI content"; icon: Icons.spark; selected: show-ai-settings;
+                        clicked => { root.show-ai-settings = true; root.ai-settings-opened(); }
+                    }
                     Rectangle { vertical-stretch: 1; }
                     // Account switcher
                     Rectangle {
@@ -939,6 +980,24 @@ export component AppWindow inherits Window {
                                     font-weight: 700;
                                     wrap: word-wrap;
                                 }
+                                if !fullscreen && watch-ai > 0: Rectangle {
+                                    border-radius: 10px;
+                                    background: watch-ai == 2 ? #e8590c30 : #b0890030;
+                                    height: ai-row.preferred-height;
+                                    ai-row := HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        AiBadge { level: watch-ai; y: (parent.height - self.height) / 2; }
+                                        Text {
+                                            text: (watch-ai == 2 ? "AI-generated. " : "Possibly AI-generated. ") + watch-ai-reason;
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
                                 // Channel, subscribe, rating, quality
                                 if !fullscreen: HorizontalLayout {
                                     spacing: 12px;
@@ -1009,12 +1068,12 @@ export component AppWindow inherits Window {
                                 // Up next below the description on narrow windows
                                 if !fullscreen && side == 0px: VerticalLayout {
                                     spacing: 4px;
-                                    for r[i] in related: VideoRow {
+                                    for r in related: VideoRow {
                                         item: r;
                                         thumb-width: 168px;
-                                        open => { root.open-related(i); }
-                                        open-new-tab => { root.open-related-new-tab(i); }
-                                        menu(x, y) => { root.related-menu(i, x, y); }
+                                        open => { root.open-related(r.index); }
+                                        open-new-tab => { root.open-related-new-tab(r.index); }
+                                        menu(x, y) => { root.related-menu(r.index, x, y); }
                                     }
                                 }
                                 if !fullscreen: Rectangle { height: 20px; }
@@ -1034,12 +1093,12 @@ export component AppWindow inherits Window {
                             }
                             ListView {
                                 vertical-stretch: 1;
-                                for r[i] in related: VideoRow {
+                                for r in related: VideoRow {
                                     item: r;
                                     thumb-width: 168px;
-                                    open => { root.open-related(i); }
-                                    open-new-tab => { root.open-related-new-tab(i); }
-                                    menu(x, y) => { root.related-menu(i, x, y); }
+                                    open => { root.open-related(r.index); }
+                                    open-new-tab => { root.open-related-new-tab(r.index); }
+                                    menu(x, y) => { root.related-menu(r.index, x, y); }
                                 }
                             }
                         }
@@ -1111,6 +1170,69 @@ export component AppWindow inherits Window {
                     clicked => { root.menu-open = false; root.menu-action(entry.action); }
                 }
                 Text { x: 12px; text: entry.label; color: Theme.text; font-size: 13px; vertical-alignment: center; }
+            }
+        }
+    }
+
+    if show-ai-settings: Rectangle {
+        background: #000a;
+        TouchArea { mouse-cursor: pointer; clicked => { root.show-ai-settings = false; } }
+        Rectangle {
+            width: 520px;
+            height: ai-col.preferred-height;
+            border-radius: 16px;
+            background: Theme.raised;
+            TouchArea {}
+            ai-col := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text { text: "AI-generated content"; color: Theme.text; font-size: 20px; font-weight: 800; }
+                Text {
+                    text: "Framebox marks videos from channels on the AiSList community list, videos YouTube labels \"Made with AI\", and a few simple hints such as AI tool names in titles or a channel uploading many videos a day. Hints only get an \"AI?\" badge and are never hidden.";
+                    color: Theme.dim; font-size: 13px; wrap: word-wrap;
+                }
+                for choice[i] in [
+                    { label: "Hide AI-generated content", detail: "Leave out videos from listed channels. Hints still get a badge." },
+                    { label: "Show a badge", detail: "Mark AI-generated videos with \"AI\" and likely ones with \"AI?\"." },
+                    { label: "Do nothing", detail: "No badges, no hiding, and no list lookups." },
+                ]: Rectangle {
+                    property <int> mode: i == 0 ? 2 : i == 1 ? 1 : 0;
+                    height: 54px;
+                    border-radius: 10px;
+                    background: root.ai-mode == mode ? Theme.hover : choice-ta.has-hover ? Theme.panel : transparent;
+                    border-width: 1px;
+                    border-color: root.ai-mode == mode ? Theme.accent : Theme.hover;
+                    choice-ta := TouchArea { mouse-cursor: pointer; clicked => { root.set-ai-mode(mode); } }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 12px;
+                        Rectangle {
+                            width: 18px; height: 18px; border-radius: 9px;
+                            y: (parent.height - self.height) / 2;
+                            border-width: 2px;
+                            border-color: root.ai-mode == mode ? Theme.accent : Theme.dim;
+                            if root.ai-mode == mode: Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Theme.accent; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: choice.label; color: Theme.text; font-size: 14px; font-weight: 600; }
+                            Text { text: choice.detail; color: Theme.dim; font-size: 12px; overflow: elide; }
+                        }
+                    }
+                }
+                Text { text: ai-status; color: Theme.dim; font-size: 12px; wrap: word-wrap; }
+                Text {
+                    text: "Channel list: AiSList by Override92 (aisloplist.com), CC BY-NC 4.0. Updated every hour. Spot a channel that's missing or listed by mistake? Report it there.";
+                    color: Theme.dim; font-size: 12px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    Button { text: "Open aisloplist.com"; clicked => { root.open-ai-site(); } }
+                    Button { text: "Update now"; clicked => { root.ai-refresh(); } }
+                    Button { text: "Close"; clicked => { root.show-ai-settings = false; } }
+                }
             }
         }
     }
