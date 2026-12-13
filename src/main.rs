@@ -1441,11 +1441,6 @@ impl App {
             eprintln!("picture-in-picture: {e}");
             return;
         }
-        {
-            use slint::winit_030::WinitWindowAccessor;
-            use slint::winit_030::winit::window::WindowLevel;
-            let _ = pip.window().with_winit_window(|w| w.set_window_level(WindowLevel::AlwaysOnTop));
-        }
         let size = pip.window().size();
         if let Some(p) = self.player.as_ref() {
             p.set_area(size.width, size.height);

@@ -1,4 +1,4 @@
-import { Button, LineEdit, Slider, ScrollView, ListView, ComboBox, Switch, AboutSlint } from "std-widgets.slint";
+import { Button, LineEdit, Slider, ScrollView, ListView, Switch, AboutSlint } from "std-widgets.slint";
 
 export struct ItemData {
     title: string,
@@ -110,6 +110,23 @@ component IconButton inherits Rectangle {
         height: size * 0.6;
         color: active ? Theme.accent : Theme.text;
     }
+}
+
+// Text button in the player bar (quality, speed).
+component BarButton inherits Rectangle {
+    in property <string> label;
+    in property <string> tooltip;
+    in property <bool> active;
+    callback clicked;
+    width: max(40px, t.preferred-width + 16px);
+    height: 28px;
+    y: 5px;
+    border-radius: 6px;
+    background: active ? #ffffff33 : ta.has-hover ? #ffffff1f : transparent;
+    accessible-role: button;
+    accessible-label: tooltip;
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    t := Text { text: label; color: white; font-size: 12px; font-weight: 600; }
 }
 
 component NavButton inherits Rectangle {
@@ -537,6 +554,8 @@ export component AppWindow inherits Window {
     in property <string> duration-text;
     in property <string> quality-label;
     in-out property <int> quality-index: 3;
+    out property <[string]> quality-choices: ["Best", "2160p", "1440p", "1080p", "720p", "480p"];
+    out property <[string]> speed-choices: ["0.75×", "1×", "1.25×", "1.5×", "2×"];
     in-out property <int> speed-index: 1;
     in-out property <float> volume: 0.8;
     in-out property <bool> autoplay: true;
@@ -868,7 +887,8 @@ export component AppWindow inherits Window {
                                 spacing: 10px;
                                 // Video
                                 video-box := Rectangle {
-                                    property <bool> controls-hover;
+                                    // Open choice menu: 0 none, 1 quality, 2 speed.
+                                    property <int> menu;
                                     height: vh;
                                     background: black;
                                     border-radius: fullscreen ? 0px : 12px;
@@ -890,8 +910,122 @@ export component AppWindow inherits Window {
                                         opacity: 0.6;
                                     }
                                     vta := TouchArea {
-                                        clicked => { if (root.has-player) { root.toggle-play(); } else { root.start-here(); } }
+                                        clicked => {
+                                            if (video-box.menu != 0) { video-box.menu = 0; return; }
+                                            if (root.has-player) { root.toggle-play(); } else { root.start-here(); }
+                                        }
                                         double-clicked => { root.toggle-fullscreen(); }
+                                        // Controls are children of the video's touch area, so moving onto
+                                        // them keeps it hovered (no flicker), and they are hidden rather
+                                        // than destroyed.
+                                        if has-player: Rectangle {
+                                            visible: vta.has-hover || !root.playing || video-box.menu != 0;
+                                            // Quality / speed choices, above the bar on the right.
+                                            if video-box.menu != 0: Rectangle {
+                                                x: parent.width - self.width - 12px;
+                                                y: parent.height - self.height - 70px;
+                                                width: 150px;
+                                                height: menu-col.preferred-height;
+                                                border-radius: 10px;
+                                                background: #1c1c1ef2;
+                                                TouchArea {}
+                                                menu-col := VerticalLayout {
+                                                    padding: 6px;
+                                                    for label[i] in (video-box.menu == 1 ? root.quality-choices : root.speed-choices): Rectangle {
+                                                        property <bool> current: video-box.menu == 1 ? i == root.quality-index : i == root.speed-index;
+                                                        height: 30px;
+                                                        border-radius: 6px;
+                                                        background: item-ta.has-hover ? #ffffff1f : transparent;
+                                                        item-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                if (video-box.menu == 1) {
+                                                                    root.quality-index = i;
+                                                                    root.set-quality(i);
+                                                                } else {
+                                                                    root.speed-index = i;
+                                                                    root.set-speed(i);
+                                                                }
+                                                                video-box.menu = 0;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            x: 10px;
+                                                            text: (current ? "✓  " : "     ") + label;
+                                                            color: current ? Theme.accent : white;
+                                                            font-size: 13px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                y: parent.height - self.height;
+                                                height: 64px;
+                                                background: @linear-gradient(0deg, #000d 0%, #0000 100%);
+                                                // Clicks on the bar's empty parts don't toggle playback.
+                                                TouchArea {}
+                                                VerticalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 12px;
+                                                    SeekBar {
+                                                        position: root.position;
+                                                        duration: root.duration;
+                                                        seek(s) => { root.seek(s); }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        IconButton {
+                                                            icon: playing ? Icons.pause : Icons.play; size: 38px;
+                                                            tooltip: playing ? "Pause (k)" : "Play (k)";
+                                                            clicked => { root.toggle-play(); }
+                                                        }
+                                                        IconButton { icon: Icons.replay10; size: 34px; tooltip: "Back 10 s (j)"; y: 2px; clicked => { root.seek-by(-10); } }
+                                                        IconButton { icon: Icons.forward10; size: 34px; tooltip: "Forward 10 s (l)"; y: 2px; clicked => { root.seek-by(10); } }
+                                                        Icon { commands: Icons.volume; y: (parent.height - self.height) / 2; }
+                                                        Slider {
+                                                            width: 90px;
+                                                            minimum: 0; maximum: 1; step: 0.01;
+                                                            value <=> root.volume;
+                                                            changed(v) => { root.set-volume(v); }
+                                                        }
+                                                        Text {
+                                                            text: position-text + " / " + duration-text;
+                                                            color: white; font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Rectangle { horizontal-stretch: 1; }
+                                                        if quality-label != "": Text {
+                                                            text: quality-label;
+                                                            color: #ddd; font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        BarButton {
+                                                            label: root.quality-choices[root.quality-index];
+                                                            tooltip: "Quality";
+                                                            active: video-box.menu == 1;
+                                                            clicked => { video-box.menu = video-box.menu == 1 ? 0 : 1; }
+                                                        }
+                                                        BarButton {
+                                                            label: root.speed-choices[root.speed-index];
+                                                            tooltip: "Playback speed";
+                                                            active: video-box.menu == 2;
+                                                            clicked => { video-box.menu = video-box.menu == 2 ? 0 : 2; }
+                                                        }
+                                                        IconButton {
+                                                            icon: Icons.pip; size: 36px; active: pip-open;
+                                                            tooltip: "Picture-in-picture (p)";
+                                                            clicked => { root.toggle-pip(); }
+                                                        }
+                                                        IconButton {
+                                                            icon: fullscreen ? Icons.exit-fullscreen : Icons.fullscreen; size: 36px;
+                                                            tooltip: "Full screen (f)";
+                                                            clicked => { root.toggle-fullscreen(); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     if !has-player: VerticalLayout {
                                         alignment: center;
@@ -934,62 +1068,6 @@ export component AppWindow inherits Window {
                                             width: parent.width - 20px;
                                             text: watch-error; color: white; wrap: word-wrap; font-size: 12px;
                                             horizontal-alignment: center;
-                                        }
-                                    }
-                                    // Controls overlay
-                                    if has-player && (vta.has-hover || !playing || video-box.controls-hover): Rectangle {
-                                        y: parent.height - self.height;
-                                        height: 64px;
-                                        background: @linear-gradient(0deg, #000d 0%, #0000 100%);
-                                        TouchArea {
-                                            changed has-hover => { video-box.controls-hover = self.has-hover; }
-                                        }
-                                        VerticalLayout {
-                                            padding-left: 12px;
-                                            padding-right: 12px;
-                                            SeekBar {
-                                                position: root.position;
-                                                duration: root.duration;
-                                                seek(s) => { root.seek(s); }
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 6px;
-                                                IconButton {
-                                                    icon: playing ? Icons.pause : Icons.play; size: 38px;
-                                                    tooltip: playing ? "Pause (k)" : "Play (k)";
-                                                    clicked => { root.toggle-play(); }
-                                                }
-                                                IconButton { icon: Icons.replay10; size: 34px; tooltip: "Back 10 s (j)"; y: 2px; clicked => { root.seek-by(-10); } }
-                                                IconButton { icon: Icons.forward10; size: 34px; tooltip: "Forward 10 s (l)"; y: 2px; clicked => { root.seek-by(10); } }
-                                                Icon { commands: Icons.volume; y: (parent.height - self.height) / 2; }
-                                                Slider {
-                                                    width: 90px;
-                                                    minimum: 0; maximum: 1; step: 0.01;
-                                                    value <=> root.volume;
-                                                    changed(v) => { root.set-volume(v); }
-                                                }
-                                                Text {
-                                                    text: position-text + " / " + duration-text;
-                                                    color: white; font-size: 12px;
-                                                    vertical-alignment: center;
-                                                }
-                                                Rectangle { horizontal-stretch: 1; }
-                                                if quality-label != "": Text {
-                                                    text: quality-label;
-                                                    color: #ddd; font-size: 11px;
-                                                    vertical-alignment: center;
-                                                }
-                                                IconButton {
-                                                    icon: Icons.pip; size: 36px; active: pip-open;
-                                                    tooltip: "Picture-in-picture (p)";
-                                                    clicked => { root.toggle-pip(); }
-                                                }
-                                                IconButton {
-                                                    icon: fullscreen ? Icons.exit-fullscreen : Icons.fullscreen; size: 36px;
-                                                    tooltip: "Full screen (f)";
-                                                    clicked => { root.toggle-fullscreen(); }
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -1055,22 +1133,6 @@ export component AppWindow inherits Window {
                                         icon: Icons.thumb-down; active: watch-like == -1;
                                         label: "";
                                         clicked => { root.dislike(); }
-                                    }
-                                    ComboBox {
-                                        width: 120px;
-                                        height: 34px;
-                                        y: (parent.height - self.height) / 2;
-                                        model: ["Best", "2160p", "1440p", "1080p", "720p", "480p"];
-                                        current-index <=> root.quality-index;
-                                        selected => { root.set-quality(self.current-index); }
-                                    }
-                                    ComboBox {
-                                        width: 90px;
-                                        height: 34px;
-                                        y: (parent.height - self.height) / 2;
-                                        model: ["0.75×", "1×", "1.25×", "1.5×", "2×"];
-                                        current-index <=> root.speed-index;
-                                        selected => { root.set-speed(self.current-index); }
                                     }
                                 }
                                 // Description
@@ -1425,6 +1487,7 @@ export component PipWindow inherits Window {
     callback close-pip();
     callback area(length, length);
     title: video-title == "" ? "Framebox" : video-title;
+    always-on-top: true;
     background: black;
     preferred-width: 480px;
     preferred-height: 270px;
