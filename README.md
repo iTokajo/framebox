@@ -9,6 +9,7 @@ Written in Rust, with a UI that draws without a GPU process and stays light on m
 - Tabs: open any video, channel or playlist in a new tab with middle-click, Ctrl/⌘-click or the right-click menu
 - One player shared by all tabs: a background tab starts when you first open it, and keeps its place when another tab takes over
 - Mini player while you browse other tabs, full screen, playback speed, quality choice
+- Picture-in-picture: a small, resizable window that stays on top of other apps, with play/pause and seeking (<kbd>P</kbd>, or the button in the player or mini player)
 - Search, or paste a video link straight into the search box
 - Sign in with Google (device-code flow, works with any browser); switch between accounts and channels
 - Higher-quality formats only when your account has them (for example Premium bitrates), shown in the player
@@ -18,7 +19,7 @@ Written in Rust, with a UI that draws without a GPU process and stays light on m
 - Shorts are not shown
 - AI-generated content: hide it, mark it with a badge, or do nothing (see below)
 
-Keyboard: <kbd>Space</kbd>/<kbd>K</kbd> play/pause, <kbd>J</kbd>/<kbd>L</kbd> ±10 s, <kbd>←</kbd>/<kbd>→</kbd> ±5 s, <kbd>F</kbd> full screen,
+Keyboard: <kbd>Space</kbd>/<kbd>K</kbd> play/pause, <kbd>J</kbd>/<kbd>L</kbd> ±10 s, <kbd>←</kbd>/<kbd>→</kbd> ±5 s, <kbd>F</kbd> full screen, <kbd>P</kbd> picture-in-picture,
 <kbd>Ctrl/⌘ T</kbd> new tab, <kbd>Ctrl/⌘ W</kbd> close tab, <kbd>Ctrl Tab</kbd> next tab, <kbd>Ctrl/⌘ L</kbd> search, <kbd>Esc</kbd> leave full screen.
 
 ## How it works

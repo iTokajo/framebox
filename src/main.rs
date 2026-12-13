@@ -230,6 +230,10 @@ struct App {
     menu_target: RefCell<Option<Item>>,
     loading_more: Cell<bool>,
     fullscreen: Cell<bool>,
+    /// Picture-in-picture window, while open.
+    pip: RefCell<Option<PipWindow>>,
+    /// Size of the main window's video box, in physical pixels.
+    main_area: Cell<(u32, u32)>,
     media: RefCell<Option<media::Media>>,
 }
 
@@ -1133,6 +1137,18 @@ impl App {
         ui.set_duration(0.0);
         ui.set_position_text(fmt_time(start).into());
         ui.set_duration_text("".into());
+        if let Some(pip) = self.pip.borrow().as_ref() {
+            pip.set_frame(Image::default());
+            let w = Rc::downgrade(self);
+            self.image(&format!("https://i.ytimg.com/vi/{video_id}/sddefault.jpg"), 640.0, 360.0, move |_, img| {
+                if let Some(a) = w.upgrade()
+                    && let Some(p) = a.pip.borrow().as_ref()
+                {
+                    p.set_poster(img);
+                }
+            });
+        }
+        self.sync_pip();
         ui.set_quality_label("".into());
         self.resolve_and_load(view_uid, video_id, start);
         self.update_mini();
@@ -1193,6 +1209,7 @@ impl App {
     }
 
     fn push_playback_state(&self) {
+        self.sync_pip();
         let ui = self.ui();
         if let Some(p) = self.playback.borrow().as_ref() {
             ui.set_playing(p.playing);
@@ -1204,6 +1221,11 @@ impl App {
     }
 
     fn on_player_event(self: &Rc<Self>, ev: mpv::Event) {
+        self.on_player_event_inner(ev);
+        self.sync_pip();
+    }
+
+    fn on_player_event_inner(self: &Rc<Self>, ev: mpv::Event) {
         let ui = self.ui();
         let Some(view_uid) = self.playback.borrow().as_ref().map(|p| p.view_uid) else { return };
         match ev {
@@ -1353,6 +1375,123 @@ impl App {
         let _ = self.ui().window().with_winit_window(|w| {
             w.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
         });
+    }
+
+    // ------------------------------------------------- picture-in-picture
+
+    fn toggle_pip(self: &Rc<Self>) {
+        if self.pip.borrow().is_some() {
+            self.close_pip();
+        } else {
+            self.open_pip();
+        }
+    }
+
+    /// Opens a small always-on-top window with the playing video.
+    fn open_pip(self: &Rc<Self>) {
+        if self.playback.borrow().is_none() || self.pip.borrow().is_some() {
+            return;
+        }
+        if self.fullscreen.get() {
+            self.toggle_fullscreen();
+        }
+        let pip = match PipWindow::new() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("picture-in-picture: {e}");
+                return;
+            }
+        };
+        let w = Rc::downgrade(self);
+        macro_rules! on {
+            ($on:ident, |$app:ident $(, $arg:ident)*| $body:expr) => {{
+                let w = w.clone();
+                pip.$on(move |$($arg),*| {
+                    if let Some($app) = w.upgrade() {
+                        $body
+                    }
+                });
+            }};
+        }
+        on!(on_toggle_play, |a| a.toggle_play());
+        on!(on_seek, |a, s| a.seek(s as f64));
+        on!(on_seek_by, |a, s| a.seek_by(s as f64));
+        // The window is dropped on the next turn, never inside its own callback.
+        on!(on_close_pip, |a| Timer::single_shot(Duration::ZERO, move || a.close_pip()));
+        on!(on_back_to_app, |a| Timer::single_shot(Duration::ZERO, move || a.pip_back_to_app()));
+        on!(on_area, |a, width, height| {
+            let s = a.pip.borrow().as_ref().map(|p| p.window().scale_factor()).unwrap_or(1.0);
+            if let Some(p) = a.player.as_ref() {
+                p.set_area((width * s) as u32, (height * s) as u32);
+            }
+        });
+        {
+            let w = w.clone();
+            pip.window().on_close_requested(move || {
+                if let Some(a) = w.upgrade() {
+                    // Closing from the title bar: drop it on the next turn.
+                    Timer::single_shot(Duration::ZERO, move || a.close_pip());
+                }
+                slint::CloseRequestResponse::HideWindow
+            });
+        }
+        pip.set_poster(self.ui().get_poster());
+        pip.set_frame(self.ui().get_video_frame());
+        if let Err(e) = pip.show() {
+            eprintln!("picture-in-picture: {e}");
+            return;
+        }
+        {
+            use slint::winit_030::WinitWindowAccessor;
+            use slint::winit_030::winit::window::WindowLevel;
+            let _ = pip.window().with_winit_window(|w| w.set_window_level(WindowLevel::AlwaysOnTop));
+        }
+        let size = pip.window().size();
+        if let Some(p) = self.player.as_ref() {
+            p.set_area(size.width, size.height);
+        }
+        *self.pip.borrow_mut() = Some(pip);
+        self.ui().set_pip_open(true);
+        self.sync_pip();
+    }
+
+    fn close_pip(self: &Rc<Self>) {
+        let Some(pip) = self.pip.borrow_mut().take() else { return };
+        let _ = pip.hide();
+        self.ui().set_pip_open(false);
+        let (w, h) = self.main_area.get();
+        if let Some(p) = self.player.as_ref()
+            && w > 0
+        {
+            p.set_area(w, h);
+        }
+    }
+
+    /// Closes picture-in-picture and shows the video in the main window.
+    fn pip_back_to_app(self: &Rc<Self>) {
+        self.close_pip();
+        self.show_player();
+        use slint::winit_030::WinitWindowAccessor;
+        let _ = self.ui().window().with_winit_window(|w| {
+            w.set_minimized(false);
+            w.focus_window();
+        });
+    }
+
+    fn sync_pip(&self) {
+        let Some(pip) = self.pip.borrow().as_ref().map(|p| p.clone_strong()) else { return };
+        match self.playback.borrow().as_ref() {
+            Some(p) => {
+                pip.set_video_title(p.title.as_str().into());
+                pip.set_playing(p.playing);
+                pip.set_position(p.position as f32);
+                pip.set_duration(p.duration as f32);
+            }
+            None => {
+                pip.set_playing(false);
+                pip.set_frame(Image::default());
+            }
+        }
     }
 
     fn update_media_meta(&self) {
@@ -1985,7 +2124,11 @@ fn main() -> anyhow::Result<()> {
                         if let Some(app) = APP.with(|a| a.borrow().clone())
                             && app.playback.borrow().is_some()
                         {
-                            app.ui().set_video_frame(Image::from_rgba8(frame));
+                            let img = Image::from_rgba8(frame);
+                            if let Some(pip) = app.pip.borrow().as_ref() {
+                                pip.set_frame(img.clone());
+                            }
+                            app.ui().set_video_frame(img);
                         }
                     });
                 }
@@ -2025,6 +2168,8 @@ fn main() -> anyhow::Result<()> {
         menu_target: RefCell::new(None),
         loading_more: Cell::new(false),
         fullscreen: Cell::new(false),
+        pip: RefCell::new(None),
+        main_area: Cell::new((0, 0)),
         media: RefCell::new(None),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
@@ -2077,10 +2222,18 @@ fn main() -> anyhow::Result<()> {
         p.set_speed(SPEEDS.get(i as usize).copied().unwrap_or(1.0))
     });
     cb!(on_toggle_fullscreen, |a| a.toggle_fullscreen());
-    cb!(on_video_area, |a, w, h| if let Some(p) = a.player.as_ref() {
+    cb!(on_video_area, |a, w, h| {
         let s = a.scale();
-        p.set_area((w * s) as u32, (h * s) as u32)
+        let area = ((w * s) as u32, (h * s) as u32);
+        a.main_area.set(area);
+        // While picture-in-picture is open, frames are sized for it.
+        if a.pip.borrow().is_none()
+            && let Some(p) = a.player.as_ref()
+        {
+            p.set_area(area.0, area.1)
+        }
     });
+    cb!(on_toggle_pip, |a| a.toggle_pip());
     cb!(on_like, |a| a.rate(true));
     cb!(on_dislike, |a| a.rate(false));
     cb!(on_toggle_subscribe, |a| a.toggle_watch_subscribe());
