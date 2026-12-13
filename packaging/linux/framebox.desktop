@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Framebox
+Comment=Lightweight video player with tabs
+Exec=framebox
+Icon=framebox
+Categories=AudioVideo;Video;Player;
+Terminal=false
+StartupWMClass=framebox
